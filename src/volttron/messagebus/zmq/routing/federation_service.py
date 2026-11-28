@@ -5,8 +5,8 @@ from pathlib import Path
 from typing import Dict
 
 import gevent
-import httpx
-from httpx import HTTPError
+import httpx2
+from httpx2 import HTTPError
 from watchdog.events import FileSystemEventHandler
 from watchdog_gevent import Observer
 
@@ -21,8 +21,8 @@ _log = logging.getLogger(__name__)
 
 DEFAULT_GROUP = "default"
 DEFAULT_RETRY_PERIOD = 30  # seconds
-logging.getLogger("httpcore.http11").setLevel(logging.WARNING)
-logging.getLogger("httpcore.connection").setLevel(logging.WARNING)
+logging.getLogger("httpcore2.http11").setLevel(logging.WARNING)
+logging.getLogger("httpcore2.connection").setLevel(logging.WARNING)
 
 
 class _PlatformInstance:
@@ -76,7 +76,7 @@ class FederationService:
         self._messagebus = messagebus
         self._registered_platforms: Dict[str, _PlatformInstance] = {}
         self._registry_url = None
-        self._httpx_client = httpx.Client(timeout=10.0)
+        self._httpx_client = httpx2.Client(timeout=10.0)
         self._federation_config_path = Path(self._options.volttron_home) / "federation_config.json"
         self._federation_enabled = self._options.enable_federation
         self._retry_period = DEFAULT_RETRY_PERIOD
