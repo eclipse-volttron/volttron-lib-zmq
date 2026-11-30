@@ -5,8 +5,8 @@ from pathlib import Path
 from typing import Dict
 
 import gevent
-import httpx
-from httpx import HTTPError
+import httpx2
+from httpx2 import HTTPError
 from watchdog.events import FileSystemEventHandler
 from watchdog_gevent import Observer
 
@@ -21,8 +21,10 @@ _log = logging.getLogger(__name__)
 
 DEFAULT_GROUP = "default"
 DEFAULT_RETRY_PERIOD = 30  # seconds
-logging.getLogger("httpcore.http11").setLevel(logging.WARNING)
-logging.getLogger("httpcore.connection").setLevel(logging.WARNING)
+# Fallback only: how often federation_config.json is polled when the watchdog observer cannot be started
+CONFIG_POLL_INTERVAL = 5  # seconds
+logging.getLogger("httpcore2.http11").setLevel(logging.WARNING)
+logging.getLogger("httpcore2.connection").setLevel(logging.WARNING)
 
 
 class _PlatformInstance:
@@ -33,8 +35,6 @@ class _PlatformInstance:
         self.address = address
         self.public_credentials = public_credentials
         self.group = group
-        self.connected = False
-        self.last_heartbeat = None
 
     def to_dict(self) -> dict:
         """Convert to dictionary for serialization"""
@@ -42,23 +42,18 @@ class _PlatformInstance:
             "id": self.platform_id,
             "address": self.address,
             "public_credentials": self.public_credentials,
-            "group": self.group,
-            "connected": self.connected,
-            "last_heartbeat": self.last_heartbeat
+            "group": self.group
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> '_PlatformInstance':
         """Create instance from dictionary"""
-        instance = cls(
+        return cls(
             platform_id=data["id"],
             address=data["address"],
             public_credentials=data["public_credentials"],
             group=data.get("group", DEFAULT_GROUP)
         )
-        instance.connected = data.get("connected", False)
-        instance.last_heartbeat = data.get("last_heartbeat")
-        return instance
 
 
 class FederationService:
@@ -76,17 +71,26 @@ class FederationService:
         self._messagebus = messagebus
         self._registered_platforms: Dict[str, _PlatformInstance] = {}
         self._registry_url = None
-        self._httpx_client = httpx.Client(timeout=10.0)
+        self._httpx_client = httpx2.Client(timeout=10.0)
         self._federation_config_path = Path(self._options.volttron_home) / "federation_config.json"
         self._federation_enabled = self._options.enable_federation
         self._retry_period = DEFAULT_RETRY_PERIOD
         self._registry_connection_successful = False
         self._registry_last_attempt = 0
         self._enable_cache = enable_cache
+        # platform-lookup service is optional. Without it (file-only mode) peers are read from
+        # federation_config.json, which belongs to the operator: the service reads it but never writes it,
+        # except to create an empty one when none exists. Must be decided before _load_config() runs.
+        self._file_only = not options.federation_url
+        # Platforms whose connections have been applied from federation_config.json
+        self._federation_platforms = {}
+        # Config watcher: watchdog observer, or a polling greenlet if the observer cannot be started
+        self._federation_observer = None
+        self._config_poll_greenlet = None
         # Load any existing federation configuration
         self._load_config()
 
-        self._registry_url = options.federation_url.split('#')[0]
+        self._registry_url = options.federation_url.split('#')[0] if options.federation_url else None
         # record of greenlets that handle replay from cache. one per external server
         self.cache_publisher_greenlets = {}  # {server_address: greenlet}
         # stop event for the cache_publisher_greenlets
@@ -105,24 +109,31 @@ class FederationService:
         # Register self with platform look up service and periodically poll for changes in federated volttron instances
         self._start_federation()
 
-        # TODO - combine with registered_platforms?
-        self._federation_platforms = {}
-        self._federation_connections = {}  # Dict[platform_id, connection_info]
-
-        # Setup federation file watcher
-        self._federation_observer = None
+        # Setup federation file watcher. Connections are only created from federation_config.json, so this is
+        # needed in both modes; _setup_federation_watcher falls back to polling if the observer fails.
         self._setup_federation_watcher()
 
+        if self._federation_enabled and not self._registry_url:
+            # File-only mode: no registry to trigger a config write, so connect to the peers
+            # already listed in federation_config.json now.
+            gevent.spawn(self.process_federation_config)
+
     def _load_config(self):
-        """Load federation configuration from file"""
+        """Load federation configuration from file.
+
+        In registry mode the stored platforms seed self._registered_platforms. In file-only mode the file is
+        only read by process_federation_config(), so nothing is loaded here and the file is never rewritten.
+        """
         if not self._federation_config_path.exists():
             _log.info("No federation configuration file found, creating new configuration")
             self._save_config()
             return
 
+        if self._file_only:
+            return
+
         try:
             config = json.loads(self._federation_config_path.read_text())
-            self._registry_url = config.get('registry_url')
 
             # Load platforms from config
             platforms_data = config.get('platforms', [])
@@ -136,11 +147,16 @@ class FederationService:
             _log.info(f"Loaded federation configuration with {len(self._registered_platforms)} platforms")
         except Exception as e:
             _log.error(f"Error loading federation config: {e}")
-            # Create a new config file if loading fails
+            # Registry mode only: the registry repopulates the file, so start from a fresh one
             self._save_config()
 
     def _save_config(self):
-        """Save federation configuration to file"""
+        """Save federation configuration to file.
+
+        In file-only mode the file belongs to the operator; the service only creates it when missing.
+        """
+        if self._file_only and self._federation_config_path.exists():
+            return
         try:
             config = {
                 'registry_url': self._registry_url,
@@ -167,8 +183,10 @@ class FederationService:
                 # Schedule registration with retry mechanism
                 self._registry_greenlet = gevent.spawn(self._registry_connection_loop)
             else:
-                # If no registry, just connect to platforms from config
-                self._register_stored_platforms()
+                # No registry: peers come only from federation_config.json (processed after init;
+                # credentials are registered when each connection is added)
+                _log.info(f"No federation-url configured. Federating with peers listed in "
+                          f"{self._federation_config_path}")
 
     def _registry_connection_loop(self):
         """Periodically try to register and get platforms from the registry"""
@@ -197,9 +215,8 @@ class FederationService:
         success = self.register_with_federation(self._registry_url, self._options.federation_password)
 
         if success:
+            # register_with_federation() already performs the initial platform discovery
             _log.info("Successfully registered with federation registry")
-            # Do an initial platform discovery
-            self._discover_platforms()
         else:
             _log.warning(f"Failed to register with registry, will retry in {self._retry_period} seconds")
 
@@ -210,20 +227,14 @@ class FederationService:
         count = self.discover_and_register_platforms()
         _log.debug(f"Platform discovery found {count} platforms")
 
-    def _register_stored_platforms(self):
-        """register remote platforms stored in configuration"""
-        # TODO - do we need to call this method for config that is already saved. In theory if entries exists in
-        #  federation config, it should have corresponding file in credential store too. Check.
-        for platform_id, platform in list(self._registered_platforms.items()):
-            _log.info(f"Registering stored platform {platform_id} at {platform.address}")
-            self._auth_service.register_remote_platform(platform.platform_id, platform.public_credentials)
-            _log.info(f"Registered stored platform {platform_id} at {platform.address}")
-
     def shutdown(self, **kwargs):
         """Handle shutdown tasks"""
         _log.info(f"Stopping Federation Service")
-        self._federation_observer.stop()
-        self._federation_observer.join()
+        if self._federation_observer is not None:
+            self._federation_observer.stop()
+            self._federation_observer.join()
+        if self._config_poll_greenlet is not None:
+            self._config_poll_greenlet.kill()
 
         # Stop connection loop greenlet
         if hasattr(self, '_registry_greenlet'):
@@ -250,7 +261,7 @@ class FederationService:
         # Disconnect from all platforms
         self._disconnect_all_platforms()
 
-        # Save final state to configuration
+        # Save final state to configuration (no-op in file-only mode)
         self._save_config()
         _log.info("Completed shutdown of federation service")
 
@@ -277,12 +288,11 @@ class FederationService:
         # Use the first address as our externally reachable address
         platform_address = self._options.address[0]
 
-        # Simple validation of the address format
-        if not (platform_address.startswith('tcp://') or
-                platform_address.startswith('ipc://') or
-                platform_address.startswith('inproc://')):
+        # Must be reachable by other platforms and accepted by the platform-lookup service,
+        # which only allows tcp:// and ipc:// (inproc:// is process-local and unusable remotely).
+        if not platform_address.startswith(('tcp://', 'ipc://')):
             _log.error(f"Invalid address format for federation: {platform_address}")
-            _log.error("Address should start with tcp://, ipc://, or inproc://")
+            _log.error("Address should start with tcp:// or ipc://")
             return False
 
         # Get our platform's public credentials using auth service
@@ -406,7 +416,7 @@ class FederationService:
                             connected_count += 1
                         else:
                             # Platform exists with same details, just count it
-                            connected_count += 1 if existing_platform.connected else 0
+                            connected_count += 1
                     else:
                         # New platform discovered
                         _log.info(f"Discovered new platform: {platform_id}")
@@ -448,17 +458,25 @@ class FederationService:
         self._routing_service.disconnect_external_instances(platform.platform_id)
 
     def _disconnect_all_platforms(self):
-        """Disconnect from all connected platforms"""
-        for platform_id, platform in list(self._registered_platforms.items()):
+        """Stop cache replay for every platform connected from the federation config.
+
+        Sockets themselves are closed by RoutingService.shutdown().
+        """
+        # _federation_platforms holds the applied connections in both modes. Cache replay state is keyed by
+        # platform id (RoutingService calls on_connect with the instance name), not by address.
+        for platform_id in list(self._federation_platforms.keys()):
             try:
-                if platform.connected:
-                    self._routing_service.disconnect_external_instances(platform_id)
-                self.on_disconnect(platform.address)
+                self.on_disconnect(platform_id)
             except Exception as e:
                 _log.error(f"Error disconnecting from platform {platform_id}: {e}")
 
     def _setup_federation_watcher(self):
-        """Setup watchdog observer for federation config file"""
+        """Watch federation_config.json for changes.
+
+        Connections are only created from this file (registry discovery writes it; operators edit it in
+        file-only mode). If the watchdog observer cannot be started, fall back to polling the file rather than
+        leaving federation with no way to pick up changes.
+        """
         try:
             self._federation_observer = Observer()
             handler = FederationConfigHandler(self)
@@ -471,8 +489,32 @@ class FederationService:
             _log.info(f"Federation config watcher started for: {self._federation_config_path}")
 
         except Exception as e:
-            _log.error(f"Failed to setup federation config watcher: {e}")
+            _log.error(f"Failed to setup federation config watcher: {e}. Polling {self._federation_config_path} "
+                       f"every {CONFIG_POLL_INTERVAL}s instead")
             self._federation_observer = None
+            self._config_poll_greenlet = gevent.spawn(self._poll_federation_config)
+
+    @staticmethod
+    def _config_signature(path: Path):
+        """Return (mtime_ns, size) of the file, or None if it does not exist"""
+        try:
+            stat = path.stat()
+            return stat.st_mtime_ns, stat.st_size
+        except FileNotFoundError:
+            return None
+
+    def _poll_federation_config(self):
+        """Fallback for the watchdog observer: process the config whenever the file changes"""
+        last = self._config_signature(self._federation_config_path)
+        while True:
+            gevent.sleep(CONFIG_POLL_INTERVAL)
+            current = self._config_signature(self._federation_config_path)
+            if current != last:
+                last = current
+                try:
+                    self.process_federation_config()
+                except Exception as e:
+                    _log.error(f"Error processing federation config: {e}")
 
     def process_federation_config(self):
         """Process federation config file changes called by file watcher/observer"""
@@ -482,14 +524,25 @@ class FederationService:
             self._clear_all_federation_connections()
             return
 
-        with open(self._federation_config_path, 'r') as f:
-            config_data = json.load(f)
+        try:
+            with open(self._federation_config_path, 'r') as f:
+                config_data = json.load(f)
+        except (OSError, ValueError) as e:
+            # file may be hand edited / partially written; keep existing connections
+            _log.error(f"Unable to read federation config {self._federation_config_path}: {e}")
+            return
 
-        _log.debug(f"Processing federation config with {len(config_data)} platforms")
+        platforms = config_data.get('platforms', []) if isinstance(config_data, dict) else []
+        valid = []
+        for p in platforms:
+            if isinstance(p, dict) and all(k in p for k in ('id', 'address', 'public_credentials')):
+                valid.append(p)
+            else:
+                _log.error(f"Ignoring invalid federation config entry (needs id, address, public_credentials): {p}")
 
-        if 'platforms' in config_data:
-            # Compare with current platforms and update connections
-            self._update_federation_connections(config_data['platforms'])
+        _log.debug(f"Processing federation config with {len(valid)} platforms")
+        # Compare with current platforms and update connections
+        self._update_federation_connections(valid)
 
     def _update_federation_connections(self, new_platforms_list):
         """Update federation connections based on config changes"""
@@ -544,9 +597,17 @@ class FederationService:
         # Extract connection details
         address = platform_config['address']
         public_credentials = platform_config['public_credentials']
-        group = platform_config.get('group', 'default')
 
         _log.info(f"Creating federation connection: {platform_id} -> {address}")
+
+        if self._file_only:
+            # With a registry, discovery already registered the credentials. In file-only mode
+            # do it here so the remote platform is accepted by the local auth service.
+            try:
+                self._auth_service.register_remote_platform(platform_id, public_credentials)
+            except Exception as e:
+                _log.error(f"Failed to register credentials for {platform_id}: {e}")
+                return
 
         our_creds: VolttronCredentials = self._auth_service.get_credentials(identity=PLATFORM)
         success = self._routing_service.add_external_route(
@@ -557,13 +618,6 @@ class FederationService:
         )
 
         if success:
-            connection_info = {
-                'platform_id': platform_id,
-                'address': address,
-                'public_credentials': public_credentials,
-                'group': group
-            }
-            self._federation_connections[platform_id] = connection_info
             _log.info(f"#################FEDERATION CONNECTION ESTABLISHED to {platform_id} at {address}")
         else:
             _log.error(f"Failed to establish federation connection to {platform_id}")
@@ -573,9 +627,6 @@ class FederationService:
         # try:
         if hasattr(self, '_routing_service') and self._routing_service:
             self._routing_service.remove_external_route(platform_id)
-
-        if platform_id in self._federation_connections:
-            del self._federation_connections[platform_id]
 
         if platform_id in self._federation_platforms:
             del self._federation_platforms[platform_id]
@@ -593,7 +644,7 @@ class FederationService:
 
     def _clear_all_federation_connections(self):
         """Clear all federation connections"""
-        platform_ids = list([p['id'] for p in self._federation_platforms])
+        platform_ids = list(self._federation_platforms.keys())
         for platform_id in platform_ids:
             self._remove_federation_connection(platform_id)
 
@@ -737,4 +788,20 @@ class FederationConfigHandler(FileSystemEventHandler):
         if not event.is_directory and event.src_path.endswith('federation_config.json'):
             _log.debug(f"Federation config created: {event.src_path}")
             gevent.sleep(0.1)
+            self.federation_service.process_federation_config()
+
+    def on_deleted(self, event):
+        # process_federation_config() clears all federation connections when the file is missing
+        if not event.is_directory and event.src_path.endswith('federation_config.json'):
+            _log.debug(f"Federation config deleted: {event.src_path}")
+            self.federation_service.process_federation_config()
+
+    def on_moved(self, event):
+        # Atomic saves (write a temp file, then rename it over the target) only produce a move event.
+        # Moving the config away is handled like a delete; process_federation_config() checks which it is.
+        dest_path = str(getattr(event, 'dest_path', '') or '')
+        src_path = str(event.src_path)
+        if not event.is_directory and (dest_path.endswith('federation_config.json')
+                                       or src_path.endswith('federation_config.json')):
+            _log.debug(f"Federation config moved: {src_path} -> {dest_path}")
             self.federation_service.process_federation_config()
