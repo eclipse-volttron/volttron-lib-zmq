@@ -119,12 +119,16 @@ class ZapAuthenticator(Authenticator):
             events = sock.poll(timeout)
             now = time()
             if events:
+                zap = sock.recv_multipart()
                 try:
-                    self._handle_zap_request(sock.recv_multipart(), now, blocked, wait_list)
+                    self._handle_zap_request(zap, now, blocked, wait_list)
                 except Exception:
                     # One bad or unexpected request must never end the loop; the platform would then stop
-                    # authenticating every new connection until it restarts.
-                    _log.exception("ZAP request handling failed; continuing")
+                    # authenticating every new connection until it restarts. The request is answered at once with
+                    # 500 (internal error, ZAP RFC 27) so the client fails fast instead of waiting for libzmq's
+                    # handshake timeout: the fault is the platform's, not the client's, so there is no back-off.
+                    _log.exception("ZAP request handling failed; answered 500 and continuing")
+                    self._reply_internal_error(sock, zap)
             while wait_list:
                 expire, address, response = wait_list[0]
                 if now < expire:
@@ -138,6 +142,16 @@ class ZapAuthenticator(Authenticator):
                 except KeyError:
                     pass
             timeout = (wait_list[0][0] - now) if wait_list else None
+
+    @staticmethod
+    def _reply_internal_error(sock, zap):
+        """Answer a ZAP request whose handling failed with 500; nothing is sent if the request has no envelope."""
+        if len(zap) < 4:
+            return
+        try:
+            sock.send_multipart(zap[:4] + [b"500", b"Internal error", b"", b""])
+        except Exception:
+            _log.exception("Could not answer a failed ZAP request")
 
     def _handle_zap_request(self, zap, now, blocked, wait_list):
         """Authenticate one ZAP request. On success reply 200 at once; on failure schedule a 400 after a short,
