@@ -22,6 +22,11 @@ from .credentials_creator import encode_key
 
 _log = logging.getLogger(__name__)
 
+# Upper bound of the per-address back-off before a failed authentication is answered 400. Below libzmq's default
+# handshake timeout (30 s), so the client receives the failure instead of timing out; a later reply would be
+# discarded by libzmq along with the connection.
+_MAX_FAILURE_DELAY_S = 25
+
 _dump_re = re.compile(r"([,\\])")
 _load_re = re.compile(r"\\(.)|,")
 
@@ -184,8 +189,8 @@ class ZapAuthenticator(Authenticator):
             delay = random.random()
         else:
             delay = delay * 2 if now < expire else random.random()
-            if delay > 100:
-                delay = 100
+            if delay > _MAX_FAILURE_DELAY_S:
+                delay = _MAX_FAILURE_DELAY_S
         expire = now + delay
         bisect.insort(wait_list, (expire, address, response))
         blocked[address] = expire, delay
