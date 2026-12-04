@@ -1,4 +1,6 @@
+import bisect
 import logging
+import random
 import re
 
 import gevent
@@ -19,6 +21,11 @@ from .credentials_creator import encode_key
 
 
 _log = logging.getLogger(__name__)
+
+# Upper bound of the per-address back-off before a failed authentication is answered 400. Below libzmq's default
+# handshake timeout (30 s), so the client receives the failure instead of timing out; a later reply would be
+# discarded by libzmq along with the connection.
+_MAX_FAILURE_DELAY_S = 25
 
 _dump_re = re.compile(r"([,\\])")
 _load_re = re.compile(r"\\(.)|,")
@@ -118,80 +125,15 @@ class ZapAuthenticator(Authenticator):
             now = time()
             if events:
                 zap = sock.recv_multipart()
-
-                version = zap[2]
-                if version != b"1.0":
-                    continue
-                domain, address, userid, kind = zap[4:8]
-                credentials = zap[8:]
-                if kind == b"CURVE":
-                    credentials[0] = encode_key(credentials[0])
-                elif kind not in [b"NULL", b"PLAIN"]:
-                    continue
-                response = zap[:4]
-                domain = domain.decode("utf-8")
-                address = address.decode("utf-8")
-                kind = kind.decode("utf-8")
-                user = self.zap_authenticate(domain, address, credentials[0])
-                _log.info(f"AUTH: After authenticate user id: {user}, {userid}")
-                if user:
-                    _log.info(
-                        "authentication success: userid=%r domain=%r, address=%r, "
-                        "mechanism=%r, credentials=%r, user=%r",
-                        userid,
-                        domain,
-                        address,
-                        kind,
-                        credentials[:1],
-                        user,
-                    )
-                    response.extend([b"200", b"SUCCESS", user.encode("utf-8"), b""])
-                    sock.send_multipart(response)
-                else:
-                    userid = str(uuid.uuid4())
-                    _log.info(
-                        "authentication failure: userid=%r, domain=%r, address=%r, "
-                        "mechanism=%r, credentials=%r",
-                        userid,
-                        domain,
-                        address,
-                        kind,
-                        credentials,
-                    )
-                    # If in setup mode, add/update auth entry
-                    if self._setup_mode:
-                        self._update_auth_entry(domain, address, kind, credentials[0], userid)
-                        _log.info(
-                            "new authentication entry added in setup mode: domain=%r, address=%r, "
-                            "mechanism=%r, credentials=%r, user_id=%r",
-                            domain,
-                            address,
-                            kind,
-                            credentials[:1],
-                            userid,
-                        )
-                        response.extend([b"200", b"SUCCESS", b"", b""])
-                        _log.debug("AUTH response: {}".format(response))
-                        sock.send_multipart(response)
-                    else:
-                        if type(userid) == bytes:
-                            userid = userid.decode("utf-8")
-                        self._update_auth_pending(domain, address, kind, credentials[0], userid)
-
-                    try:
-                        expire, delay = blocked[address]
-                    except KeyError:
-                        delay = random.random()
-                    else:
-                        if now >= expire:
-                            delay = random.random()
-                        else:
-                            delay *= 2
-                            if delay > 100:
-                                delay = 100
-                    expire = now + delay
-                    bisect.bisect(wait_list, (expire, address, response))
-                    blocked[address] = expire, delay
+                try:
+                    self._handle_zap_request(zap, now, blocked, wait_list)
+                except Exception:
+                    # One bad or unexpected request must never end the loop; the platform would then stop
+                    # authenticating every new connection until it restarts. The request is answered at once with
+                    # 500 (internal error, ZAP RFC 27) so the client fails fast instead of waiting for libzmq's
+                    # handshake timeout: the fault is the platform's, not the client's, so there is no back-off.
+                    _log.exception("ZAP request handling failed; answered 500 and continuing")
+                    self._reply_internal_error(sock, zap)
             while wait_list:
                 expire, address, response = wait_list[0]
                 if now < expire:
@@ -205,6 +147,53 @@ class ZapAuthenticator(Authenticator):
                 except KeyError:
                     pass
             timeout = (wait_list[0][0] - now) if wait_list else None
+
+    @staticmethod
+    def _reply_internal_error(sock, zap):
+        """Answer a ZAP request whose handling failed with 500; nothing is sent if the request has no envelope."""
+        if len(zap) < 4:
+            return
+        try:
+            sock.send_multipart(zap[:4] + [b"500", b"Internal error", b"", b""])
+        except Exception:
+            _log.exception("Could not answer a failed ZAP request")
+
+    def _handle_zap_request(self, zap, now, blocked, wait_list):
+        """Authenticate one ZAP request. On success reply 200 at once; on failure schedule a 400 after a short,
+        per-address exponential backoff. An unknown key is a failure, not an error, and is not recorded for later
+        approval (modular has no pending-approval flow)."""
+        version = zap[2]
+        if version != b"1.0":
+            return
+        domain, address, userid, kind = zap[4:8]
+        credentials = zap[8:]
+        if kind == b"CURVE":
+            credentials[0] = encode_key(credentials[0])
+        elif kind not in [b"NULL", b"PLAIN"]:
+            return
+        response = zap[:4]
+        domain = domain.decode("utf-8")
+        address = address.decode("utf-8")
+        kind = kind.decode("utf-8")
+        user = self.zap_authenticate(domain, address, credentials[0])
+        if user:
+            _log.info("authentication success: domain=%r address=%r mechanism=%r user=%r",
+                      domain, address, kind, user)
+            response.extend([b"200", b"SUCCESS", user.encode("utf-8"), b""])
+            self.zap_socket.send_multipart(response)
+            return
+        _log.info("authentication failure: domain=%r address=%r mechanism=%r", domain, address, kind)
+        try:
+            expire, delay = blocked[address]
+        except KeyError:
+            delay = random.random()
+        else:
+            delay = delay * 2 if now < expire else random.random()
+            if delay > _MAX_FAILURE_DELAY_S:
+                delay = _MAX_FAILURE_DELAY_S
+        expire = now + delay
+        bisect.insort(wait_list, (expire, address, response))
+        blocked[address] = expire, delay
 
     def zap_authenticate(self, domain: str, address: str, credentials: str) -> str | None:
         """
@@ -227,9 +216,13 @@ class ZapAuthenticator(Authenticator):
 
         _log.debug(f"AUTH: domain={domain}, address={address}, credentials={credentials}")
 
-        matched_credential = self._credentials_store.retrieve_credentials(publickey=credentials,
-                                                                          domain=domain,
-                                                                          address=address)
+        try:
+            matched_credential = self._credentials_store.retrieve_credentials(publickey=credentials,
+                                                                              domain=domain,
+                                                                              address=address)
+        except KeyError:
+            # No stored credential has this public key: an unknown key, not an error.
+            return None
 
         if matched_credential:
             return matched_credential.identity
